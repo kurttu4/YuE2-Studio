@@ -1,0 +1,36 @@
+name: Auto Sync Fork
+
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge upstream changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/deepbeepmeep/WanGP.git
+          git fetch upstream main
+          # Мержим только файлы, игнорируя папку .github (где лежат воркфлоу)
+          git merge upstream/main -X theirs --no-edit --no-commit
+          git reset HEAD .github/
+          git checkout .github/
+          # git commit -m "Auto-sync with upstream" || echo "No changes to commit"
+          # git push origin main
+          if git commit -m "Auto-sync with upstream"; then
+            git push origin main
+          else
+            echo "No changes to commit"
+          fi
