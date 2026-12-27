@@ -2,7 +2,7 @@ name: Auto Sync Fork
 
 on:
   schedule:
-    - cron: '0 0 * * 0'
+    - cron: '0 0 * * 0' # Каждый день в 00:00 UTC (02:00 по Киеву)
   workflow_dispatch:
 
 permissions:
@@ -17,7 +17,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Merge upstream changes safely
+      - name: Sync upstream changes safely
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -26,28 +26,68 @@ jobs:
           git remote add upstream https://github.com/timoncool/YuE2-Studio.git
           git fetch upstream main
 
-          # Проверяем, есть ли вообще новые коммиты в upstream
-          if git merge-base --is-ancestor upstream/main HEAD; then
-            echo "Already up to date."
+          UPSTREAM_SHA=$(git rev-parse upstream/main)
+          SHORT_SHA=$(git rev-parse --short upstream/main)
+          MARKER=".upstream-sync-sha"
+
+          # Первый запуск: фиксируем текущий upstream/main
+          if [ ! -f "$MARKER" ]; then
+            echo "$UPSTREAM_SHA" > "$MARKER"
+            git add -f "$MARKER"
+            git commit -m "Initialize upstream sync marker ($SHORT_SHA)"
+            git push origin main
+            echo "Initialized sync marker at $SHORT_SHA."
             exit 0
           fi
 
-          # Пробуем обычный merge: твои правки сохраняются, чужие добавляются
-          if git merge upstream/main --no-edit --no-commit; then
-            # Не трогаем папку .github (чтобы не перезаписать свой sync.yml и не упасть по правам GITHUB_TOKEN)
-            git reset HEAD -- .github/
-            git checkout HEAD -- .github/
+          BASE=$(tr -d '[:space:]' < "$MARKER")
+          if [ "$BASE" = "$UPSTREAM_SHA" ]; then
+            echo "Already up to date ($SHORT_SHA)."
+            exit 0
+          fi
+
+          # Настоящий 3-way merge в памяти между BASE, main и новым upstream/main
+          set +e
+          MERGE_OUT=$(git merge-tree --write-tree --name-only --merge-base="$BASE" HEAD "$UPSTREAM_SHA" 2>&1)
+          MERGE_RC=$?
+          set -e
+
+          TREE=$(printf '%s\n' "$MERGE_OUT" | head -n 1)
+
+          if [ "$MERGE_RC" -eq 0 ]; then
+            git read-tree --reset -u "$TREE"
+            git rm -rf --ignore-unmatch .github/
+            git checkout main -- .github/
+            echo "$UPSTREAM_SHA" > "$MARKER"
+            git add -A
+            git add -f "$MARKER"
 
             if git diff --cached --quiet; then
-              echo "No changes outside .github"
+              echo "No changes outside .github."
               exit 0
             fi
 
-            git commit -m "Auto-sync with upstream/main"
+            git commit -m "Auto-sync with upstream/main ($SHORT_SHA)"
             git push origin main
+            echo "Synced cleanly to $SHORT_SHA."
           else
-            # Конфликт: отменяем грязный merge, чтобы репозиторий остался рабочим
-            git merge --abort
-            echo "::error::Merge conflict detected! Sync manually to keep your changes."
+            # Реальный конфликт: создаём ветку upstream-sync от main (без ложных конфликтов)
+            CONFLICTS=$(printf '%s\n' "$MERGE_OUT" | tail -n +2 | sed '/^$/q' | sed '/^$/d')
+            echo "Conflicting files:"
+            printf '%s\n' "$CONFLICTS"
+
+            git checkout -B upstream-sync main
+            git read-tree --reset -u "$TREE"
+            git rm -rf --ignore-unmatch .github/
+            git checkout main -- .github/
+            echo "$UPSTREAM_SHA" > "$MARKER"
+            git add -A
+            git add -f "$MARKER"
+            git commit -m "Upstream changes ($SHORT_SHA) — resolve conflict markers before merging"
+            git push origin upstream-sync --force
+
+            echo "::error::Merge conflict in: $(echo "$CONFLICTS" | tr '\n' ' '). Edit these file(s) in branch 'upstream-sync' (remove <<<<<<< / ======= / >>>>>>>) and merge PR: https://github.com/${GITHUB_REPOSITORY}/compare/main...upstream-sync"
             exit 1
           fi
+  
+          
